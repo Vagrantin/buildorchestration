@@ -957,6 +957,7 @@ async fn main() -> Result<()> {
     // ── PHASE 8: Locate XVA ───────────────────────────────────────────────────
     info!("PHASE 8: Locating generated XVA...");
     status.phase = "phase_8_locate_xva".to_string();
+    status.detail = "Locating the exported XVA".to_string();
     status.write_to_file(STATUS_FILE)?;
 
     let xva_path = match locate_xva().await {
@@ -984,6 +985,7 @@ async fn main() -> Result<()> {
     //          already existed. Now we explicitly create (or reuse) one first.
     info!("PHASE 9: Creating GitHub Release on build-xoa-hl and uploading XVA...");
     status.phase = "phase_9_upload_asset".to_string();
+    status.detail = "Creating the release and uploading the XVA".to_string();
     status.write_to_file(STATUS_FILE)?;
 
     let image_tag = generate_image_tag(&image_source_sha);
@@ -1052,6 +1054,9 @@ async fn main() -> Result<()> {
     // ── PHASE 10: Persist version state ──────────────────────────────────────
     info!("PHASE 10: Persisting version state...");
     status.phase = "phase_10_persist_state".to_string();
+    status.detail = format!("Image {} published; recording it", image_tag);
+    // The alert reads this file: without a write here it still showed phase 9 in progress (#108).
+    status.write_to_file(STATUS_FILE)?;
 
     // A fallback image records the RPM's commit, so the next run retries HEAD.
     version_state.image_xoa_hl_sha = image_source_sha.clone();
@@ -1059,13 +1064,24 @@ async fn main() -> Result<()> {
     version_state.image_tag = image_tag.clone(); // FIX #12: was never set
     version_state.image_rpm_tag = rpm_tag.clone();
     version_state.image_built_at = Some(Utc::now());
-    version_state
-        .save()
-        .context("Failed to persist version state")?;
-
     // State is saved before the docs PR. If GitHub/CI fails, the next normal
     // no-change run (or --record-matrix) retries without rebuilding the XVA.
-    record_image_matrix(&client, &image_tag, &rpm_tag).await?;
+    let recorded = async {
+        version_state
+            .save()
+            .context("Failed to persist version state")?;
+        record_image_matrix(&client, &image_tag, &rpm_tag).await
+    }
+    .await;
+    if let Err(e) = recorded {
+        status.status = WorkflowStatus::Failure;
+        status.detail = format!(
+            "Image {} published, but recording it failed: {:#}",
+            image_tag, e
+        );
+        status.write_to_file(STATUS_FILE)?;
+        return Err(e);
+    }
 
     // ── PHASE 11: Write final status ──────────────────────────────────────────
     info!("PHASE 11: Finalizing...");
