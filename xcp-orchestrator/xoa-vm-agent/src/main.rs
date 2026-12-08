@@ -1028,7 +1028,7 @@ async fn main() -> Result<()> {
             "XOA HomeLab Edition VM image\nSource commit (xoa-hl): {}\nSource commit (build-xoa-hl): {}\nxoa-hl RPM tag: `{}`\nxoa-hl RPM: `{}`\n",
             image_source_sha, build_xoa_hl_head_sha, rpm_tag, rpm_name
         );
-        client.patch(&release.url).json(&serde_json::json!({ "body": body }))
+        client.patch(&release.url).json(&release_patch(&release.tag_name, serde_json::json!({ "body": body })))
             .send().await?.error_for_status()?;
         publish_release(&client, &release).await
     }.await;
@@ -2339,7 +2339,10 @@ async fn create_github_release(
         if !r.draft {
             r = client
                 .patch(&r.url)
-                .json(&serde_json::json!({ "draft": true }))
+                .json(&release_patch(
+                    &r.tag_name,
+                    serde_json::json!({ "draft": true }),
+                ))
                 .send()
                 .await?
                 .error_for_status()?
@@ -2394,10 +2397,14 @@ async fn publish_release(client: &reqwest::Client, release: &ReleaseHandle) -> R
     #[derive(serde::Deserialize)]
     struct Published {
         html_url: String,
+        tag_name: String,
     }
     let published: Published = client
         .patch(&release.url)
-        .json(&serde_json::json!({ "draft": false, "make_latest": "true" }))
+        .json(&release_patch(
+            &release.tag_name,
+            serde_json::json!({ "draft": false, "make_latest": "true" }),
+        ))
         .send()
         .await
         .context("Failed to publish the release")?
@@ -2406,8 +2413,21 @@ async fn publish_release(client: &reqwest::Client, release: &ReleaseHandle) -> R
         .json()
         .await
         .context("Failed to parse the published release")?;
+    if published.tag_name != release.tag_name {
+        bail!(
+            "release published as {} instead of {}",
+            published.tag_name,
+            release.tag_name
+        );
+    }
     info!("Published GitHub Release: {}", published.html_url);
     Ok(published.html_url)
+}
+
+/// Every release PATCH repeats tag_name: editing a draft without it leaves it untagged.
+fn release_patch(tag: &str, mut fields: serde_json::Value) -> serde_json::Value {
+    fields["tag_name"] = serde_json::Value::String(tag.to_string());
+    fields
 }
 
 /// Waits before each upload attempt: a dropped connection or DNS outage gets about 20 minutes to clear.
@@ -2612,6 +2632,13 @@ async fn upload_asset_once(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn release_patches_keep_the_tag() {
+        let patch = super::release_patch("xoa-image-1", serde_json::json!({ "body": "b" }));
+        assert_eq!(patch["tag_name"], "xoa-image-1");
+        assert_eq!(patch["body"], "b");
+    }
+
     use super::*;
     use shared::ReleaseAsset;
 
