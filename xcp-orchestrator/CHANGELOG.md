@@ -2,6 +2,16 @@
 
 All notable changes to the XCP-orchestrator workspace are documented in this file.
 
+## 0.3.9.4 (xcp-orchestrator-v0.3.9.4, xoa-vm-agent only)
+
+Release branch release/xoa-vm-agent-0.3.9.4: main at buildorchestration#48. It also
+carries the 0.3.9.3 changes (#43, #46) and every Unreleased entry below.
+
+- **xoa-vm-agent**: every release edit sends `tag_name` (buildorchestration#48).
+  0.3.9.3 edited the draft body without it, so Jenkins build #108 published
+  `xoa-image-20261208-6bff115` untagged and failed recording it. Publishing now
+  fails at once if the published tag differs.
+
 ## Unreleased
 
 - **xoa-vm-agent**: check free disk space before pushing the xoa-hl RPM tag, not
