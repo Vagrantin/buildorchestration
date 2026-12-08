@@ -2,6 +2,18 @@
 
 All notable changes to the XCP-orchestrator workspace are documented in this file.
 
+## 0.3.9.5 (xcp-orchestrator-v0.3.9.5, xoa-vm-agent only)
+
+Release branch release/xoa-vm-agent-0.3.9.5: main at buildorchestration#49. It also
+carries the 0.3.9.4 change (#48), the 0.3.9.3 changes (#43, #46) and every
+Unreleased entry below.
+
+- **xoa-vm-agent**: the status file stays accurate after Packer
+  (buildorchestration#49). Phases 8 and 9 set their own detail, phase 10 writes
+  the file once the image is published, and a phase 10 failure is recorded.
+  Jenkins build #108's alert showed phase 9 in progress and a missing XVA that
+  had been published.
+
 ## Unreleased
 
 - **xoa-vm-agent**: check free disk space before pushing the xoa-hl RPM tag, not
