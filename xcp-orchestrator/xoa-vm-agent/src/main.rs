@@ -68,6 +68,11 @@ const ALMALINUX_VERSION: &str = "9";
 const ALMALINUX_ISO_URL: &str =
     "https://repo.almalinux.org/almalinux/9/isos/x86_64/AlmaLinux-9-latest-x86_64-minimal.iso";
 
+/// Built-in ISO SR of every XCP-HL host; SR_ISO_NAME overrides.
+const DEFAULT_ISO_SR_NAME: &str = "XCP-HL ISO library";
+/// Directory behind the built-in ISO library, named in the "SR full" message.
+const ISO_LIBRARY_DIR: &str = "/var/opt/xen/xcp-hl-iso";
+
 /// Default minimum free space (GB) for build + output artefacts; MIN_FREE_DISK_GB overrides.
 const DEFAULT_MIN_FREE_DISK_GB: u64 = 100;
 
@@ -182,6 +187,10 @@ struct BuildConfig {
     xcpng_user: String,
     xcpng_password: String,
     sr_name: String,
+    /// SR the ISO is uploaded to when it exists on the host; empty means sr_name.
+    sr_iso_name: String,
+    /// Upload SR chosen on the host before Packer runs: sr_iso_name or, when absent, sr_name.
+    iso_upload_sr: String,
     vm_network_name: String,
     vm_name: String,
     vm_disk_size_mb: u32,
@@ -206,6 +215,8 @@ impl Default for BuildConfig {
             xcpng_user: "root".to_string(),
             xcpng_password: String::new(),
             sr_name: "Local storage".to_string(),
+            sr_iso_name: DEFAULT_ISO_SR_NAME.to_string(),
+            iso_upload_sr: String::new(),
             vm_network_name: "Pool-wide network associated with eth0".to_string(),
             vm_name: "XOA-hl".to_string(),
             vm_disk_size_mb: 10000,
@@ -248,11 +259,13 @@ impl BuildConfig {
                     .with_context(|| format!("Failed to parse {}", path))?;
                 info!(
                     "Build config loaded from {}: xcpng_ip={}, xcpng_user={}, sr_name={:?}, \
-                     network={:?}, vm_name={}, disk={}MB, memory={}MB, min_free={}GB",
+                     sr_iso_name={:?}, network={:?}, vm_name={}, disk={}MB, memory={}MB, \
+                     min_free={}GB",
                     path,
                     config.xcpng_ip,
                     config.xcpng_user,
                     config.sr_name,
+                    config.sr_iso_name,
                     config.vm_network_name,
                     config.vm_name,
                     config.vm_disk_size_mb,
@@ -311,6 +324,7 @@ fn apply_build_config(config: &mut BuildConfig, content: &str) -> Result<()> {
             "XCPNG_IP" => config.xcpng_ip = value.to_string(),
             "XCPNG_USER" => config.xcpng_user = value.to_string(),
             "SR_NAME" => config.sr_name = value.to_string(),
+            "SR_ISO_NAME" => config.sr_iso_name = value.to_string(),
             "VM_NETWORK_NAME" => config.vm_network_name = value.to_string(),
             "VM_NAME" => config.vm_name = value.to_string(),
             "VM_DISK_SIZE_MB" => config.vm_disk_size_mb = parse_mb(value)?,
@@ -878,13 +892,12 @@ async fn main() -> Result<()> {
         status.write_to_file(STATUS_FILE)?;
         return Err(e);
     }
-    // Not fatal: without it, Packer simply uploads the ISO again.
+    // Fatal: a missing ISO library falls back to SR_NAME, a full or unplugged one stops the build.
     if let Err(e) = prepare_iso_vdi(&mut config).await {
-        config.reuse_iso_vdi = false;
-        warn!(
-            "Could not check the ISO disk on {}: {:#}",
-            config.xcpng_ip, e
-        );
+        status.status = WorkflowStatus::Failure;
+        status.detail = format!("ISO SR check failed: {:#}", e);
+        status.write_to_file(STATUS_FILE)?;
+        return Err(e);
     }
 
     // ── PHASE 6: Generate build files ────────────────────────────────────────
@@ -1750,6 +1763,7 @@ fn generate_packer_template(config: &BuildConfig) -> String {
     "iso_url": "{iso_url}",
     "iso_checksum": "{iso_chk}",{iso_name}
     "sr_name": "{sr_name}",
+    "sr_iso_name": {sr_iso_name},
     "vm_name": "{vm_name}",
     "vm_description": "XOA HomeLab Edition, AlmaLinux {ver}",
     "disk_size": {disk_mb},
@@ -1834,6 +1848,12 @@ fn generate_packer_template(config: &BuildConfig) -> String {
             String::new()
         },
         sr_name = config.sr_name,
+        // Empty means the pool default SR to the plugin, so name sr_name instead.
+        sr_iso_name = serde_json::Value::from(if config.iso_upload_sr.is_empty() {
+            config.sr_name.as_str()
+        } else {
+            config.iso_upload_sr.as_str()
+        }),
         vm_name = config.vm_name,
         disk_mb = config.vm_disk_size_mb,
         mem_mb = config.vm_memory_mb,
@@ -2095,42 +2115,229 @@ async fn xapi_login(config: &BuildConfig) -> Result<(reqwest::Client, String, St
     Ok((client, url, s))
 }
 
-/// Before Packer: drop older detached ISO uploads, and reuse the checksum-named disk if present.
+/// Where Packer uploads the ISO, decided from the host's SR and PBD records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IsoTarget {
+    /// The ISO SR exists and is attached; `free` is None when the SR cannot tell.
+    Library { sr: String, free: Option<u64> },
+    /// No SR has the ISO SR name (or SR_ISO_NAME is empty): upload to sr_name.
+    Fallback,
+}
+
+/// Free bytes of an SR record; None when XAPI reports an unknown size (-1).
+fn sr_free_bytes(record: &serde_json::Value) -> Option<u64> {
+    let size = record["physical_size"].as_i64()?;
+    let used = record["physical_utilisation"].as_i64()?;
+    (size >= 0 && used >= 0).then(|| size.saturating_sub(used) as u64)
+}
+
+/// Falls back to `fallback` only when no SR is named `name`; one that is not attached is an error.
+fn find_iso_library(
+    srs: &serde_json::Value,
+    pbds: &serde_json::Value,
+    name: &str,
+    fallback: &str,
+) -> Result<IsoTarget> {
+    if name.is_empty() {
+        return Ok(IsoTarget::Fallback);
+    }
+    let named: Vec<_> = srs
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, r)| r["name_label"].as_str() == Some(name))
+        .collect();
+    let (sr, record) = match named.as_slice() {
+        [] => return Ok(IsoTarget::Fallback),
+        [one] => *one,
+        many => bail!(
+            "{} SRs are named {:?}; Packer needs a unique ISO SR name. \
+             Rename the extra ones or set SR_ISO_NAME",
+            many.len(),
+            name
+        ),
+    };
+    let pbd_refs: Vec<&str> = record["PBDs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+        .collect();
+    let attached = pbd_refs
+        .iter()
+        .any(|p| pbds[*p]["currently_attached"].as_bool() == Some(true));
+    if !attached {
+        bail!(
+            "SR {:?} exists but is not attached (no plugged PBD), so the ISO cannot be uploaded \
+             there. The build does not fall back to {:?} for an SR that exists. Plug it with \
+             `xe pbd-plug uuid=<PBD uuid>` (see `xe pbd-list sr-name-label={:?}`) and run again",
+            name,
+            fallback,
+            name
+        );
+    }
+    Ok(IsoTarget::Library {
+        sr: sr.clone(),
+        free: sr_free_bytes(record),
+    })
+}
+
+/// Fails when the ISO SR is known to lack room for the ISO; an unknown size on either side passes.
+fn require_iso_room(name: &str, free: Option<u64>, iso_bytes: Option<u64>) -> Result<()> {
+    let gb = |b: u64| (b as f64 / GIB as f64 * 10.0).floor() / 10.0;
+    match (free, iso_bytes) {
+        (Some(free), Some(iso)) if free < iso => bail!(
+            "SR {:?} has {:.1} GB free but the ISO needs {:.1} GB ({} bytes). The build does not \
+             fall back to another SR when the ISO SR exists. Free space by deleting ISOs you no \
+             longer need: `xe vdi-list sr-name-label={:?} params=uuid,name-label,virtual-size`, \
+             then `xe vdi-destroy uuid=<uuid>` (on the built-in library the files are in {}; \
+             run `xe sr-scan` after removing one by hand), then run again",
+            name,
+            gb(free),
+            (iso as f64 / GIB as f64 * 10.0).ceil() / 10.0,
+            iso,
+            name,
+            ISO_LIBRARY_DIR
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Size of the ISO from a HEAD request; None when the server does not say.
+async fn iso_download_size(iso_url: &str) -> Option<u64> {
+    // A plain client: the GitHub client would send its token to the mirror.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .ok()?;
+    let res = client.head(iso_url).send().await.ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    // Read the header itself: reqwest reports 0 for the empty body of a HEAD reply.
+    res.headers()
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Reads the host's SRs and PBDs and picks the upload SR; refreshes the library's free space first.
+async fn resolve_iso_target(
+    client: &reqwest::Client,
+    url: &str,
+    s: &str,
+    config: &BuildConfig,
+) -> Result<IsoTarget> {
+    let srs = xapi_call(client, url, "SR.get_all_records", serde_json::json!([s])).await?;
+    let pbds = xapi_call(client, url, "PBD.get_all_records", serde_json::json!([s])).await?;
+    let target = find_iso_library(&srs, &pbds, &config.sr_iso_name, &config.sr_name)?;
+    let IsoTarget::Library { sr, free } = target else {
+        return Ok(IsoTarget::Fallback);
+    };
+    // XAPI only updates physical_utilisation on a scan.
+    let free = match xapi_call(client, url, "SR.scan", serde_json::json!([s, sr])).await {
+        Ok(_) => {
+            let record =
+                xapi_call(client, url, "SR.get_record", serde_json::json!([s, sr])).await?;
+            sr_free_bytes(&record)
+        }
+        Err(e) => {
+            warn!(
+                "SR.scan of {:?} failed, using its last known size: {:#}",
+                config.sr_iso_name, e
+            );
+            free
+        }
+    };
+    Ok(IsoTarget::Library { sr, free })
+}
+
+/// Before Packer: pick the ISO upload SR, drop older detached uploads, reuse the checksum-named disk.
+/// SR errors (library not attached, too small) are fatal; a failed disk lookup only costs an upload.
 async fn prepare_iso_vdi(config: &mut BuildConfig) -> Result<()> {
     let (client, url, s) = xapi_login(config).await?;
     let result = async {
-        let iso = iso_vdi_name(&config.almalinux_iso_url, &config.almalinux_iso_checksum);
-        let stem = iso_stem(&config.almalinux_iso_url);
-        let records =
-            xapi_call(&client, &url, "VDI.get_all_records", serde_json::json!([s])).await?;
-        let mut removed = 0;
-        let mut current = 0;
-        for (vdi, record) in records.as_object().into_iter().flatten() {
-            if record["name_label"].as_str() == Some(iso.as_str()) {
-                current += 1;
-            } else if is_stale_iso_upload(record, stem, &iso) {
-                xapi_call(&client, &url, "VDI.destroy", serde_json::json!([s, vdi])).await?;
-                removed += 1;
+        let target = resolve_iso_target(&client, &url, &s, config).await?;
+        config.iso_upload_sr = match &target {
+            IsoTarget::Library { .. } => config.sr_iso_name.clone(),
+            IsoTarget::Fallback => {
+                if config.sr_iso_name.is_empty() {
+                    info!("SR_ISO_NAME is empty: the ISO goes to {:?}", config.sr_name);
+                } else {
+                    warn!(
+                        "No SR named {:?} on {}: the ISO goes to {:?} instead",
+                        config.sr_iso_name, config.xcpng_ip, config.sr_name
+                    );
+                }
+                config.sr_name.clone()
             }
+        };
+
+        if let Err(e) = find_reusable_iso(&client, &url, &s, config).await {
+            config.reuse_iso_vdi = false;
+            warn!(
+                "Could not check the ISO disk on {}: {:#}",
+                config.xcpng_ip, e
+            );
         }
-        // The plugin refuses a name held by two disks, so only an unambiguous one is reused.
-        config.reuse_iso_vdi = current == 1;
+
+        if let (IsoTarget::Library { free, .. }, false) = (&target, config.reuse_iso_vdi) {
+            let iso_bytes = iso_download_size(&config.almalinux_iso_url).await;
+            if iso_bytes.is_none() || free.is_none() {
+                warn!(
+                    "Free space check of {:?} skipped: ISO size {:?}, SR free {:?}",
+                    config.sr_iso_name, iso_bytes, free
+                );
+            }
+            require_iso_room(&config.sr_iso_name, *free, iso_bytes)?;
+        }
         info!(
-            "ISO disk {:?} on {}: {}; removed {} older upload(s)",
-            iso,
-            config.xcpng_ip,
-            if config.reuse_iso_vdi {
-                "reused, no upload"
-            } else {
-                "absent, Packer uploads it"
-            },
-            removed
+            "ISO upload SR on {}: {:?}",
+            config.xcpng_ip, config.iso_upload_sr
         );
         Ok::<(), anyhow::Error>(())
     }
     .await;
     let _ = xapi_call(&client, &url, "session.logout", serde_json::json!([s])).await;
     result
+}
+
+/// Drops older detached ISO uploads on any SR, and reuses the checksum-named disk wherever it is.
+async fn find_reusable_iso(
+    client: &reqwest::Client,
+    url: &str,
+    s: &str,
+    config: &mut BuildConfig,
+) -> Result<()> {
+    let iso = iso_vdi_name(&config.almalinux_iso_url, &config.almalinux_iso_checksum);
+    let stem = iso_stem(&config.almalinux_iso_url);
+    let records = xapi_call(client, url, "VDI.get_all_records", serde_json::json!([s])).await?;
+    let mut removed = 0;
+    let mut current = 0;
+    for (vdi, record) in records.as_object().into_iter().flatten() {
+        if record["name_label"].as_str() == Some(iso.as_str()) {
+            current += 1;
+        } else if is_stale_iso_upload(record, stem, &iso) {
+            xapi_call(client, url, "VDI.destroy", serde_json::json!([s, vdi])).await?;
+            removed += 1;
+        }
+    }
+    // The plugin refuses a name held by two disks, so only an unambiguous one is reused.
+    config.reuse_iso_vdi = current == 1;
+    info!(
+        "ISO disk {:?} on {}: {}; removed {} older upload(s)",
+        iso,
+        config.xcpng_ip,
+        if config.reuse_iso_vdi {
+            "reused, no upload"
+        } else {
+            "absent, Packer uploads it"
+        },
+        removed
+    );
+    Ok(())
 }
 
 /// Destroys the Packer VM `uuid` and its disks, keeping the current ISO upload for the next build.
@@ -2928,6 +3135,7 @@ mod tests {
 XCPNG_IP="192.168.7.42"
 XCPNG_USER=admin
 SR_NAME='NVMe storage'
+SR_ISO_NAME="NFS ISOs"
 VM_NETWORK_NAME="LAN"
 
 VM_DISK_SIZE_MB=20000
@@ -2938,6 +3146,7 @@ VM_MEMORY_MB="4096"
         assert_eq!(config.xcpng_ip, "192.168.7.42");
         assert_eq!(config.xcpng_user, "admin");
         assert_eq!(config.sr_name, "NVMe storage");
+        assert_eq!(config.sr_iso_name, "NFS ISOs");
         assert_eq!(config.vm_network_name, "LAN");
         assert_eq!(config.vm_disk_size_mb, 20000);
         assert_eq!(config.vm_memory_mb, 4096);
@@ -2971,6 +3180,7 @@ VM_MEMORY_MB="4096"
         assert_eq!(config.xcpng_ip, d.xcpng_ip);
         assert_eq!(config.xcpng_user, d.xcpng_user);
         assert_eq!(config.sr_name, d.sr_name);
+        assert_eq!(config.sr_iso_name, d.sr_iso_name);
         assert_eq!(config.vm_network_name, d.vm_network_name);
         assert_eq!(config.vm_name, d.vm_name);
         assert_eq!(config.vm_disk_size_mb, d.vm_disk_size_mb);
@@ -3292,5 +3502,193 @@ VM_MEMORY_MB="4096"
         let mut config = BuildConfig::default();
         assert!(apply_build_config(&mut config, "not a key value line\n").is_err());
         assert!(apply_build_config(&mut config, "VM_MEMORY_MB=lots\n").is_err());
+    }
+
+    /// SR and PBD records shaped like the Dev host's JSON-RPC replies (2026-12-22).
+    fn host_records(
+        library_attached: bool,
+        library_used: i64,
+    ) -> (serde_json::Value, serde_json::Value) {
+        let srs = serde_json::json!({
+            "OpaqueRef:local": {"name_label": "Local storage", "type": "ext",
+                "physical_size": 437908725760_i64, "physical_utilisation": 105851158528_i64,
+                "PBDs": ["OpaqueRef:pbd-local"]},
+            "OpaqueRef:tools": {"name_label": "XCP-ng Tools", "type": "iso",
+                "physical_size": -1, "physical_utilisation": -1, "PBDs": ["OpaqueRef:pbd-tools"]},
+            "OpaqueRef:lib": {"name_label": DEFAULT_ISO_SR_NAME, "type": "iso",
+                "physical_size": 20957446144_i64, "physical_utilisation": library_used,
+                "PBDs": ["OpaqueRef:pbd-lib"], "other_config": {"xcp-hl-managed": "iso-store"}},
+        });
+        let pbds = serde_json::json!({
+            "OpaqueRef:pbd-local": {"currently_attached": true},
+            "OpaqueRef:pbd-tools": {"currently_attached": true},
+            "OpaqueRef:pbd-lib": {"currently_attached": library_attached},
+        });
+        (srs, pbds)
+    }
+
+    #[test]
+    fn iso_library_is_the_default_upload_sr() {
+        let d = BuildConfig::default();
+        assert_eq!(d.sr_iso_name, "XCP-HL ISO library");
+        assert_eq!(d.sr_name, "Local storage");
+        let mut config = BuildConfig::default();
+        apply_build_config(&mut config, "SR_ISO_NAME=\n").unwrap();
+        assert_eq!(config.sr_iso_name, "");
+    }
+
+    #[test]
+    fn attached_iso_library_is_chosen_with_its_free_space() {
+        let (srs, pbds) = host_records(true, 2121728);
+        let target = find_iso_library(&srs, &pbds, DEFAULT_ISO_SR_NAME, "Local storage").unwrap();
+        assert_eq!(
+            target,
+            IsoTarget::Library {
+                sr: "OpaqueRef:lib".into(),
+                free: Some(20957446144 - 2121728)
+            }
+        );
+    }
+
+    #[test]
+    fn missing_iso_library_falls_back_to_sr_name() {
+        let (srs, pbds) = host_records(true, 0);
+        let srs = serde_json::json!({"OpaqueRef:local": srs["OpaqueRef:local"].clone()});
+        assert_eq!(
+            find_iso_library(&srs, &pbds, DEFAULT_ISO_SR_NAME, "Local storage").unwrap(),
+            IsoTarget::Fallback
+        );
+        // A name that matches nothing is "missing" too; an empty name opts out.
+        let (srs, pbds) = host_records(true, 0);
+        assert_eq!(
+            find_iso_library(&srs, &pbds, "Other ISO SR", "Local storage").unwrap(),
+            IsoTarget::Fallback
+        );
+        assert_eq!(
+            find_iso_library(&srs, &pbds, "", "Local storage").unwrap(),
+            IsoTarget::Fallback
+        );
+    }
+
+    #[test]
+    fn unattached_iso_library_is_an_error_not_a_fallback() {
+        let (srs, pbds) = host_records(false, 0);
+        let e = find_iso_library(&srs, &pbds, DEFAULT_ISO_SR_NAME, "Local storage")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("\"XCP-HL ISO library\" exists but is not attached"),
+            "{e}"
+        );
+        assert!(e.contains("does not fall back to \"Local storage\""), "{e}");
+        assert!(e.contains("xe pbd-plug"), "{e}");
+    }
+
+    #[test]
+    fn duplicate_iso_sr_names_are_an_error() {
+        let (mut srs, pbds) = host_records(true, 0);
+        srs["OpaqueRef:lib2"] = srs["OpaqueRef:lib"].clone();
+        let e = find_iso_library(&srs, &pbds, DEFAULT_ISO_SR_NAME, "Local storage").unwrap_err();
+        assert!(e.to_string().contains("2 SRs are named"), "{e}");
+    }
+
+    #[test]
+    fn unknown_sr_size_reads_as_unknown_free_space() {
+        let (srs, _) = host_records(true, 0);
+        assert_eq!(sr_free_bytes(&srs["OpaqueRef:tools"]), None);
+        assert_eq!(sr_free_bytes(&srs["OpaqueRef:lib"]), Some(20957446144));
+    }
+
+    #[test]
+    fn full_iso_library_fails_with_sizes_and_how_to_free_space() {
+        let iso = 2985295872; // AlmaLinux-9-latest-x86_64-minimal.iso on 2026-12-22
+        let free = 2 * GIB;
+        let e = require_iso_room(DEFAULT_ISO_SR_NAME, Some(free), Some(iso))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("SR \"XCP-HL ISO library\" has 2.0 GB free"),
+            "{e}"
+        );
+        assert!(e.contains("the ISO needs 2.8 GB (2985295872 bytes)"), "{e}");
+        assert!(e.contains("xe vdi-destroy uuid=<uuid>"), "{e}");
+        assert!(e.contains("/var/opt/xen/xcp-hl-iso"), "{e}");
+        assert!(e.contains("does not fall back"), "{e}");
+        // Exactly enough room passes; so does an unknown size on either side.
+        assert!(require_iso_room(DEFAULT_ISO_SR_NAME, Some(iso), Some(iso)).is_ok());
+        assert!(require_iso_room(DEFAULT_ISO_SR_NAME, None, Some(iso)).is_ok());
+        assert!(require_iso_room(DEFAULT_ISO_SR_NAME, Some(free), None).is_ok());
+    }
+
+    #[test]
+    fn packer_template_names_the_upload_sr() {
+        let mut config = BuildConfig {
+            almalinux_iso_checksum: "sha256:7762a4b45a66235726db".to_string(),
+            iso_upload_sr: DEFAULT_ISO_SR_NAME.to_string(),
+            ..Default::default()
+        };
+        let t: serde_json::Value =
+            serde_json::from_str(&generate_packer_template(&config)).unwrap();
+        assert_eq!(t["builders"][0]["sr_iso_name"], "XCP-HL ISO library");
+        assert_eq!(t["builders"][0]["sr_name"], "Local storage");
+
+        // Unresolved never reaches the plugin as "", which means the pool default SR.
+        config.iso_upload_sr = String::new();
+        let t: serde_json::Value =
+            serde_json::from_str(&generate_packer_template(&config)).unwrap();
+        assert_eq!(t["builders"][0]["sr_iso_name"], "Local storage");
+
+        config.iso_upload_sr = "ISO \"quoted\" SR".to_string();
+        let t: serde_json::Value =
+            serde_json::from_str(&generate_packer_template(&config)).unwrap();
+        assert_eq!(t["builders"][0]["sr_iso_name"], "ISO \"quoted\" SR");
+    }
+
+    #[test]
+    fn iso_sr_check_stops_the_build_before_packer() {
+        let source = include_str!("main.rs");
+        let body = &source[source.find("async fn main()").unwrap()..];
+        let check = body.find("prepare_iso_vdi(&mut config)").unwrap();
+        assert!(body[check..].find("ISO SR check failed").unwrap() < 400);
+        assert!(check < body.find("generate_build_files(&build_dir").unwrap());
+    }
+
+    /// Live check against a real host: XAPI_URL=https://<host>/jsonrpc XAPI_SESSION_FILE=<file>.
+    #[tokio::test]
+    #[ignore]
+    async fn live_iso_library_on_a_real_host() {
+        let url = std::env::var("XAPI_URL").expect("XAPI_URL");
+        let file = std::env::var("XAPI_SESSION_FILE").expect("XAPI_SESSION_FILE");
+        let s = std::fs::read_to_string(file).unwrap().trim().to_string();
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let mut config = BuildConfig::default();
+        let IsoTarget::Library { free, .. } = resolve_iso_target(&client, &url, &s, &config)
+            .await
+            .unwrap()
+        else {
+            panic!("the host has no attached {DEFAULT_ISO_SR_NAME:?}");
+        };
+        let free = free.expect("the library reports its size");
+        println!("library free: {free} bytes");
+        let iso = iso_download_size(ALMALINUX_ISO_URL)
+            .await
+            .expect("mirror gives a size");
+        println!("AlmaLinux ISO: {iso} bytes");
+        assert!(require_iso_room(DEFAULT_ISO_SR_NAME, Some(free), Some(iso)).is_ok());
+        let full = require_iso_room(DEFAULT_ISO_SR_NAME, Some(free), Some(free + 1)).unwrap_err();
+        println!("full library: {full}");
+
+        config.sr_iso_name = "XCP-HL ISO library (absent, live test)".into();
+        let missing = resolve_iso_target(&client, &url, &s, &config)
+            .await
+            .unwrap();
+        assert_eq!(missing, IsoTarget::Fallback);
+        println!(
+            "missing library: {missing:?}, upload goes to {:?}",
+            config.sr_name
+        );
     }
 }

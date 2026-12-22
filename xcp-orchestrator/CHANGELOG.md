@@ -4,6 +4,18 @@ All notable changes to the XCP-orchestrator workspace are documented in this fil
 
 ## Unreleased
 
+- **xoa-vm-agent**: upload the AlmaLinux ISO to the host's built-in
+  `XCP-HL ISO library` SR instead of `Local storage` (new build.config key
+  `SR_ISO_NAME`, Packer option `sr_iso_name`). Only a host without that SR
+  falls back to `SR_NAME`. A library that is too small for the ISO, not
+  attached, or not unique stops the build before Packer with a message that
+  says how to fix it. The ISO SR check is now fatal; it used to be a warning.
+  Reuse of the checksum-named disk and the removal of older `temp=temp`
+  uploads still look at every SR, so they cover the library. A disk already on
+  `Local storage` is reused until the ISO changes; its successor goes to the
+  library and the old one is removed. The plugin's upload, label rename, CD and
+  floppy attach were checked on an `iso` SR of the Dev host (2026-12-22).
+
 - **xoa-vm-agent**: check free disk space before pushing the xoa-hl RPM tag, not
   only after. Jenkins build #93 published an RPM, then had no room for its image.
   The failure message shows one decimal; unreadable `df` output is an error.
