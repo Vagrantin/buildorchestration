@@ -1,44 +1,153 @@
 //! GitHub API helpers and client functions.
 
 use super::*;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 //use std::str::FromUtf8Error;
 use std::time::Instant;
 
-/// Create a GitHub client with authentication token
-pub fn create_github_client(token: &str) -> Result<Client, OrchestratorError> {
+/// The only hosts that may receive the GitHub token.
+const GITHUB_TOKEN_HOSTS: [&str; 2] = ["api.github.com", "uploads.github.com"];
+
+/// True when `url` is HTTPS on the default port of a host allowed to receive the token.
+pub fn is_github_token_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.port().is_none()
+            && u.host_str()
+                .is_some_and(|h| GITHUB_TOKEN_HOSTS.contains(&h))
+    })
+}
+
+/// HTTP client holding the GitHub token. It only builds requests for the GitHub API hosts.
+#[derive(Clone)]
+pub struct GitHubClient {
+    http: Client,
+    auth: reqwest::header::HeaderValue,
+}
+
+impl GitHubClient {
+    /// Request with the token for a GitHub API URL; any other URL fails before sending.
+    pub fn request(&self, method: reqwest::Method, url: impl AsRef<str>) -> RequestBuilder {
+        let url = url.as_ref();
+        if is_github_token_url(url) {
+            return self
+                .http
+                .request(method, url)
+                .header(reqwest::header::AUTHORIZATION, self.auth.clone());
+        }
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "unparsable-url".to_string());
+        tracing::error!(
+            "GitHub client refused a request to {}: not a GitHub API host",
+            host
+        );
+        // A hostless URL makes reqwest return a builder error from send(), so nothing leaves.
+        let refused = reqwest::Url::parse(&format!("github-token-refused:{}", host))
+            .expect("hostless refusal URL parses");
+        self.http.request(method, refused)
+    }
+
+    pub fn get(&self, url: impl AsRef<str>) -> RequestBuilder {
+        self.request(reqwest::Method::GET, url)
+    }
+
+    pub fn post(&self, url: impl AsRef<str>) -> RequestBuilder {
+        self.request(reqwest::Method::POST, url)
+    }
+
+    pub fn put(&self, url: impl AsRef<str>) -> RequestBuilder {
+        self.request(reqwest::Method::PUT, url)
+    }
+
+    pub fn patch(&self, url: impl AsRef<str>) -> RequestBuilder {
+        self.request(reqwest::Method::PATCH, url)
+    }
+
+    pub fn delete(&self, url: impl AsRef<str>) -> RequestBuilder {
+        self.request(reqwest::Method::DELETE, url)
+    }
+}
+
+/// Create the GitHub client. The token goes per request, never in default headers.
+pub fn create_github_client(token: &str) -> Result<GitHubClient, OrchestratorError> {
+    let header_err = |e: reqwest::header::InvalidHeaderValue| {
+        OrchestratorError::GitHubApi("header creation".to_string(), e.to_string())
+    };
+    let mut auth: reqwest::header::HeaderValue =
+        format!("Bearer {}", token).parse().map_err(header_err)?;
+    // Keeps the token out of Debug output.
+    auth.set_sensitive(true);
+
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
-        "Authorization",
-        format!("Bearer {}", token)
-            .parse()
-            .map_err(|e: reqwest::header::InvalidHeaderValue| {
-                OrchestratorError::GitHubApi("header creation".to_string(), e.to_string())
-            })?,
-    );
-    headers.insert(
         "User-Agent",
-        "XCP-Orchestrator-Rust-Agent".parse().map_err(
-            |e: reqwest::header::InvalidHeaderValue| {
-                OrchestratorError::GitHubApi("header creation".to_string(), e.to_string())
-            },
-        )?,
+        "XCP-Orchestrator-Rust-Agent".parse().map_err(header_err)?,
     );
     headers.insert(
         "Accept",
-        "application/vnd.github+json".parse().map_err(
-            |e: reqwest::header::InvalidHeaderValue| {
-                OrchestratorError::GitHubApi("header creation".to_string(), e.to_string())
-            },
-        )?,
+        "application/vnd.github+json".parse().map_err(header_err)?,
     );
 
-    let client = Client::builder()
+    let http = Client::builder()
         .default_headers(headers)
         .build()
         .map_err(|e| OrchestratorError::GitHubApi("client build".to_string(), e.to_string()))?;
 
-    Ok(client)
+    Ok(GitHubClient { http, auth })
+}
+
+#[cfg(test)]
+mod github_client_tests {
+    use super::{create_github_client, is_github_token_url};
+
+    #[test]
+    fn token_hosts_are_only_the_github_api_hosts() {
+        assert!(is_github_token_url("https://api.github.com/repos/o/r"));
+        assert!(is_github_token_url(
+            "https://uploads.github.com/repos/o/r/releases/1/assets?name=a.xva"
+        ));
+        for url in [
+            "https://repo.almalinux.org/almalinux/9/isos/x86_64/CHECKSUM",
+            "https://github.com/o/r/releases/download/v1/a.rpm",
+            "https://objects.githubusercontent.com/x",
+            "https://api.github.com.evil.example/x",
+            "https://api.github.com@evil.example/x",
+            "http://api.github.com/repos/o/r",
+            "https://api.github.com:8443/repos/o/r",
+            "api.github.com/repos/o/r",
+            "",
+        ] {
+            assert!(!is_github_token_url(url), "{url} must not get the token");
+        }
+    }
+
+    #[test]
+    fn api_requests_carry_the_token() {
+        let client = create_github_client("test-token").unwrap();
+        let req = client.get("https://api.github.com/user").build().unwrap();
+        assert_eq!(req.headers()["authorization"], "Bearer test-token");
+        let req = client
+            .post("https://uploads.github.com/repos/o/r/releases/1/assets?name=a")
+            .build()
+            .unwrap();
+        assert_eq!(req.headers()["authorization"], "Bearer test-token");
+    }
+
+    #[test]
+    fn other_hosts_are_refused_before_sending() {
+        let client = create_github_client("test-token").unwrap();
+        for url in [
+            "https://repo.almalinux.org/almalinux/9/isos/x86_64/CHECKSUM",
+            "https://github.com/o/r/releases/download/v1/a.rpm",
+            "not a url",
+        ] {
+            let err = client.get(url).build().unwrap_err();
+            assert!(err.is_builder(), "{url}: {err}");
+            assert!(!err.to_string().contains("test-token"));
+        }
+    }
 }
 
 /// Parse a GitHub API response, handling errors appropriately
@@ -63,7 +172,10 @@ pub async fn parse_github_response<T: serde::de::DeserializeOwned>(
 }
 
 /// Fetch the HEAD SHA of a repository
-pub async fn fetch_repo_head_sha(client: &Client, repo: &str) -> Result<String, OrchestratorError> {
+pub async fn fetch_repo_head_sha(
+    client: &GitHubClient,
+    repo: &str,
+) -> Result<String, OrchestratorError> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/commits/{}",
         OWNER, repo, DEFAULT_BRANCH
@@ -105,7 +217,7 @@ pub fn is_non_build_path(path: &str) -> bool {
 
 /// Files changed between two commits, or `None` when GitHub cannot give the full list.
 pub async fn fetch_changed_files(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     base: &str,
     head: &str,
@@ -148,7 +260,12 @@ pub async fn fetch_changed_files(
 
 /// True only when `head` differs from `base` by non-build files alone (`is_non_build_path`).
 /// Any doubt (empty base, API error, truncated list) answers false, so the change counts.
-pub async fn only_non_build_changes(client: &Client, repo: &str, base: &str, head: &str) -> bool {
+pub async fn only_non_build_changes(
+    client: &GitHubClient,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> bool {
     if base.is_empty() || base == head {
         return false;
     }
@@ -176,7 +293,11 @@ pub async fn only_non_build_changes(client: &Client, repo: &str, base: &str, hea
 }
 
 /// Delete a tag, used to roll back a tag whose build could not be started.
-pub async fn delete_tag(client: &Client, repo: &str, tag: &str) -> Result<(), OrchestratorError> {
+pub async fn delete_tag(
+    client: &GitHubClient,
+    repo: &str,
+    tag: &str,
+) -> Result<(), OrchestratorError> {
     let ctx = format!("delete_tag {} on {}", tag, repo);
     let url = format!(
         "https://api.github.com/repos/{}/{}/git/refs/tags/{}",
@@ -201,7 +322,7 @@ pub async fn delete_tag(client: &Client, repo: &str, tag: &str) -> Result<(), Or
 
 /// Create and push a tag to a repository
 pub async fn create_and_push_tag(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     base_tag: &str,
     sha: &str,
@@ -298,7 +419,7 @@ pub fn newest_built_release(releases: &[ReleaseListItem]) -> Option<&str> {
 /// This is the ground truth for "what did we last build successfully" — unlike
 /// the local version-state files it survives state loss and failed runs.
 pub async fn fetch_latest_release_ref(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
 ) -> Result<Option<(String, String)>, OrchestratorError> {
     let url = format!(
@@ -329,7 +450,7 @@ pub async fn fetch_latest_release_ref(
 /// Resolve a tag name to the commit SHA it points at, dereferencing annotated
 /// tags (the agents push lightweight tags, so the extra hop is a fallback).
 pub async fn fetch_tag_commit_sha(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     tag: &str,
 ) -> Result<String, OrchestratorError> {
@@ -413,7 +534,7 @@ where
 
 /// List a repo's releases, newest first.
 pub async fn fetch_releases(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     per_page: u8,
 ) -> Result<Vec<ReleaseInfo>, OrchestratorError> {
@@ -820,7 +941,7 @@ fn workflow_push_runs_url(repo: &str, workflow_file: &str) -> String {
 
 /// Locate the run of `workflow_file` triggered by pushing `tag`.
 pub async fn locate_tag_triggered_run(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     workflow_file: &str,
     tag: &str,
@@ -863,7 +984,7 @@ pub async fn locate_tag_triggered_run(
 /// `event=workflow_dispatch` and carry no tag to match against — so the only
 /// reliable signal is `created_at` relative to the moment we dispatched.
 pub async fn locate_dispatch_triggered_run(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     trigger_marker: DateTime<Utc>,
 ) -> Result<(u64, String), OrchestratorError> {
@@ -904,7 +1025,7 @@ pub async fn locate_dispatch_triggered_run(
 /// `github.ref_name` inside the run resolve to that tag, which the ISO
 /// workflow relies on to derive its release version.
 pub async fn dispatch_workflow(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     workflow_file: &str,
     git_ref: &str,
@@ -939,7 +1060,7 @@ const ACTIVE_RUN_STATUSES: [&str; 3] = ["queued", "in_progress", "waiting"];
 
 /// URLs of the runs of `repo` (any workflow) that are queued or in progress.
 pub async fn list_active_runs(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
 ) -> Result<Vec<String>, OrchestratorError> {
     let mut urls = Vec::new();
@@ -965,7 +1086,7 @@ pub async fn list_active_runs(
 
 /// Query the conclusion of a workflow run
 pub async fn query_run_conclusion(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     run_id: u64,
 ) -> Result<String, OrchestratorError> {
@@ -992,7 +1113,7 @@ pub async fn query_run_conclusion(
 
 /// Fetch the latest upstream XO Lite tag
 pub async fn fetch_latest_upstream_xolite_tag(
-    client: &Client,
+    client: &GitHubClient,
 ) -> Result<String, OrchestratorError> {
     let url = "https://api.github.com/repos/vatesfr/xen-orchestra/releases?per_page=10";
     let releases: Vec<GHRelease> = parse_github_response(
@@ -1016,7 +1137,7 @@ pub async fn fetch_latest_upstream_xolite_tag(
 
 /// Fetch the upstream XO Lite version from package.json
 pub async fn fetch_upstream_xolite_version(
-    client: &Client,
+    client: &GitHubClient,
     upstream_tag: &str,
 ) -> Result<String, OrchestratorError> {
     let url = format!(
@@ -1076,7 +1197,7 @@ pub fn parse_pinned_xolite_tag(content: &str) -> Option<String> {
 /// API. Returns `Ok(None)` when the file does not exist, so callers can treat a
 /// missing pin file as "not pinned" rather than as an error.
 pub async fn fetch_repo_text_file(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     path: &str,
 ) -> Result<Option<String>, OrchestratorError> {
@@ -1110,7 +1231,9 @@ pub async fn fetch_repo_text_file(
 /// Fetch the pinned upstream XO Lite tag from the UPSTREAM_TAG file at the root
 /// of the xolite-ce repo. Returns Ok(None) when the pin file does not exist so
 /// callers can fall back to the latest upstream release.
-pub async fn fetch_pinned_xolite_tag(client: &Client) -> Result<Option<String>, OrchestratorError> {
+pub async fn fetch_pinned_xolite_tag(
+    client: &GitHubClient,
+) -> Result<Option<String>, OrchestratorError> {
     let content = match fetch_repo_text_file(client, "xolite-ce", "UPSTREAM_TAG").await? {
         Some(c) => c,
         None => return Ok(None),
@@ -1185,7 +1308,7 @@ pub fn parse_upstream_xo(content: &str) -> Option<UpstreamXoPin> {
 
 /// Read xoa-hl's `UPSTREAM_XO` pin, the version oracle for its RPM releases.
 pub async fn fetch_xoa_hl_upstream_pin(
-    client: &Client,
+    client: &GitHubClient,
 ) -> Result<UpstreamXoPin, OrchestratorError> {
     let content = fetch_repo_text_file(client, "xoa-hl", "UPSTREAM_XO")
         .await?
@@ -1204,7 +1327,7 @@ pub async fn fetch_xoa_hl_upstream_pin(
 /// Fetch the release published on `tag`. Returns `Ok(None)` when no release
 /// carries that tag yet, which is the normal state while CI is still building.
 pub async fn fetch_release_by_tag(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     tag: &str,
 ) -> Result<Option<ReleaseInfo>, OrchestratorError> {
@@ -1224,7 +1347,7 @@ pub async fn fetch_release_by_tag(
 }
 
 /// Fetch xoa-proxy version from Cargo.toml
-pub async fn fetch_xoa_proxy_version(client: &Client) -> Result<String, OrchestratorError> {
+pub async fn fetch_xoa_proxy_version(client: &GitHubClient) -> Result<String, OrchestratorError> {
     let url = format!(
         "https://api.github.com/repos/{}/xoa-proxy/contents/Cargo.toml?ref={}",
         OWNER, DEFAULT_BRANCH
@@ -1283,7 +1406,7 @@ pub fn split_leading_comments(yaml: &str) -> (String, &str) {
 /// source commit. The matrix records both so an installed host can be matched
 /// back to a row.
 pub async fn fetch_release_rpm_name(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     tag: &str,
 ) -> Result<String, OrchestratorError> {
@@ -1357,7 +1480,7 @@ mod iso_rpm_provenance_tests {
 }
 
 pub async fn fetch_iso_release_rpm_provenance(
-    client: &Client,
+    client: &GitHubClient,
     iso_tag: &str,
 ) -> Result<Option<(String, String)>, OrchestratorError> {
     let release = fetch_release_by_tag(client, "xcp-ng-ce-iso", iso_tag)
@@ -1382,7 +1505,7 @@ pub async fn fetch_iso_release_rpm_provenance(
 // One argument per matrix column.
 #[allow(clippy::too_many_arguments)]
 pub async fn append_release_matrix_entry(
-    client: &Client,
+    client: &GitHubClient,
     iso_tag: &str,
     xolite_version: &str,
     xolite_upstream: &str,
@@ -1495,7 +1618,7 @@ pub async fn append_release_matrix_entry(
 /// Record a published XOA image in the independent image-release matrix.
 /// The asset is the actual release asset name, not the temporary build VM name.
 pub async fn append_xoa_release_matrix_entry(
-    client: &Client,
+    client: &GitHubClient,
     image_tag: &str,
     rpm_tag: &str,
     asset: &str,
@@ -1786,7 +1909,7 @@ pub fn format_xoa_matrix_entry(
     ))
 }
 
-async fn image_release_date(client: &Client, tag: &str) -> Option<String> {
+async fn image_release_date(client: &GitHubClient, tag: &str) -> Option<String> {
     let url = format!(
         "https://api.github.com/repos/{}/build-xoa-hl/releases/tags/{}",
         OWNER, tag
@@ -1801,7 +1924,7 @@ async fn image_release_date(client: &Client, tag: &str) -> Option<String> {
 }
 
 /// Publication day (YYYY-MM-DD) of an xcp-ng-ce-iso release, if GitHub answers.
-async fn iso_release_date(client: &Client, tag: &str) -> Option<String> {
+async fn iso_release_date(client: &GitHubClient, tag: &str) -> Option<String> {
     let url = format!(
         "https://api.github.com/repos/{}/xcp-ng-ce-iso/releases/tags/{}",
         OWNER, tag
@@ -1826,7 +1949,7 @@ const CHANGELOG_REPOS: [&str; 6] = [
 /// The release publication timestamps delimit the PR merge window, so the
 /// publisher does not need a checkout or an appliance to produce the entry.
 pub async fn append_changelog_entry(
-    client: &Client,
+    client: &GitHubClient,
     release_repo: &str,
     tag: &str,
     components: &[(&str, &str)],
@@ -1950,7 +2073,7 @@ pub async fn append_changelog_entry(
 }
 
 async fn previous_release_time(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     tag: &str,
     published: &str,
@@ -2018,7 +2141,7 @@ fn changelog_changes(repo: &str, items: &[serde_json::Value]) -> Vec<serde_json:
 }
 
 async fn merged_changelog_prs(
-    client: &Client,
+    client: &GitHubClient,
     start: &str,
     end: &str,
 ) -> Result<Vec<serde_json::Value>, OrchestratorError> {
@@ -2104,7 +2227,7 @@ async fn gh_json(
 
 /// Puts the new file on a fresh branch from main and opens (or reuses) its PR. Returns the PR JSON.
 async fn open_matrix_pr(
-    client: &Client,
+    client: &GitHubClient,
     contents_url: &str,
     branch: &str,
     message: &str,
@@ -2172,7 +2295,7 @@ async fn open_matrix_pr(
 
 /// Waits for check run `name` on `sha` to complete; any conclusion but success is an error.
 pub async fn wait_for_check(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     sha: &str,
     name: &str,
@@ -2213,7 +2336,7 @@ pub async fn wait_for_check(
 
 /// Merges a PR whose checks passed. Retries briefly: GitHub may not see the check as satisfied yet.
 pub async fn merge_pr(
-    client: &Client,
+    client: &GitHubClient,
     repo: &str,
     number: u64,
     title: &str,

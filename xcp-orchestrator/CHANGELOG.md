@@ -4,6 +4,14 @@ All notable changes to the XCP-orchestrator workspace are documented in this fil
 
 ## Unreleased
 
+- **shared, both agents**: the GitHub token no longer leaves for non-GitHub
+  hosts (xcp-hl#458). `xoa-vm-agent` sent it to repo.almalinux.org with every
+  AlmaLinux checksum fetch, because the GitHub client put it in its default
+  headers. That fetch now uses a plain client. The new `GitHubClient` adds the
+  token per request, only for `https://api.github.com` and
+  `https://uploads.github.com`; a request to any other URL fails before it is
+  sent, with an error naming the host. Unit tests cover the allow-list.
+
 - **xoa-vm-agent**: upload the AlmaLinux ISO to the host's built-in
   `XCP-HL ISO library` SR instead of `Local storage` (new build.config key
   `SR_ISO_NAME`, Packer option `sr_iso_name`). Only a host without that SR

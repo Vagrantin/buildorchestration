@@ -23,7 +23,8 @@ use shared::{
     create_github_client, fetch_release_by_tag, fetch_releases, fetch_repo_head_sha,
     fetch_tag_commit_sha, fetch_xoa_hl_upstream_pin, list_active_runs, load_credential,
     load_github_token, locate_tag_triggered_run, only_non_build_changes, parse_ce_tag,
-    query_run_conclusion, AgentStatus, ComponentVersionState, ReleaseInfo, WorkflowStatus,
+    query_run_conclusion, AgentStatus, ComponentVersionState, GitHubClient, ReleaseInfo,
+    WorkflowStatus,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -413,7 +414,7 @@ fn next_ce_counter(
 /// or stale, the published releases are the ground truth and `state` is
 /// backfilled from them.
 async fn decide_rpm_bump(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     state: &mut ComponentVersionState,
     head_sha: &str,
 ) -> Result<RpmBump> {
@@ -1150,7 +1151,7 @@ fn parse_image_rpm_tag(body: &str) -> Result<Option<String>> {
 }
 
 async fn record_image_matrix(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     image_tag: &str,
     rpm_tag: &str,
 ) -> Result<bool> {
@@ -1208,7 +1209,7 @@ async fn record_image_matrix(
 /// elapses. Pushing the tag only starts the build, the release lands minutes
 /// later, so the URL cannot be resolved before this returns.
 async fn wait_for_rpm_release(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     tag: &str,
     timeout: Duration,
 ) -> Result<String> {
@@ -1280,7 +1281,7 @@ fn newest_rpm_release(releases: &[ReleaseInfo]) -> Option<&ReleaseInfo> {
 }
 
 /// Last published RPM release as `(tag, commit sha)`, the base for a fallback image.
-async fn resolve_fallback_rpm(client: &reqwest::Client) -> Result<(String, String)> {
+async fn resolve_fallback_rpm(client: &GitHubClient) -> Result<(String, String)> {
     let releases = fetch_releases(client, "xoa-hl", XOA_HL_RELEASE_SCAN)
         .await
         .context("Could not list xoa-hl releases for the fallback")?;
@@ -1295,7 +1296,7 @@ async fn resolve_fallback_rpm(client: &reqwest::Client) -> Result<(String, Strin
 /// Block while any xoa-hl workflow run is queued or in progress, whoever
 /// started it. Returns once the repo is idle, so the release list read next
 /// is final. Consecutive API failures are tolerated like in `wait_for_workflow`.
-async fn wait_for_xoa_hl_idle(client: &reqwest::Client, timeout: Duration) -> Result<()> {
+async fn wait_for_xoa_hl_idle(client: &GitHubClient, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let mut poll_failures: u32 = 0;
 
@@ -1333,7 +1334,7 @@ async fn wait_for_xoa_hl_idle(client: &reqwest::Client, timeout: Duration) -> Re
 }
 
 async fn wait_for_workflow(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     run_id: u64,
     run_url: &str,
     timeout: Duration,
@@ -1547,7 +1548,7 @@ async fn sync_repository() -> Result<()> {
 // ── PHASE 5: Resolve dynamic values ──────────────────────────────────────────
 
 async fn resolve_dynamic_values(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     config: &mut BuildConfig,
     rpm_tag: &str,
 ) -> Result<()> {
@@ -1558,7 +1559,7 @@ async fn resolve_dynamic_values(
         .context("ALMALINUX_ROOT_PASSWORD credential missing")?;
 
     info!("Resolving AlmaLinux ISO checksum...");
-    config.almalinux_iso_checksum = resolve_almalinux_checksum(client)
+    config.almalinux_iso_checksum = resolve_almalinux_checksum()
         .await
         .context("Failed to resolve AlmaLinux checksum")?;
     info!("Checksum: {}", config.almalinux_iso_checksum);
@@ -1573,9 +1574,14 @@ async fn resolve_dynamic_values(
     Ok(())
 }
 
-async fn resolve_almalinux_checksum(client: &reqwest::Client) -> Result<String> {
+async fn resolve_almalinux_checksum() -> Result<String> {
     let iso_filename = "AlmaLinux-9-latest-x86_64-minimal.iso";
     let base = "https://repo.almalinux.org/almalinux/9/isos/x86_64";
+    // A plain client: the AlmaLinux mirrors must never see the GitHub token.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("Failed to build the HTTP client for AlmaLinux")?;
 
     // Try BSD-style CHECKSUM first
     let checksum_url = format!("{}/CHECKSUM", base);
@@ -1622,7 +1628,7 @@ async fn resolve_almalinux_checksum(client: &reqwest::Client) -> Result<String> 
 /// Scanning the release list for the first `.rpm` asset is wrong: GitHub
 /// returns assets oldest-first, so that selected a months-old RPM. The tag is
 /// authoritative, and the filename is read from the asset, never predicted.
-async fn resolve_xoa_hl_rpm_url(client: &reqwest::Client, tag: &str) -> Result<String> {
+async fn resolve_xoa_hl_rpm_url(client: &GitHubClient, tag: &str) -> Result<String> {
     let release = fetch_release_by_tag(client, "xoa-hl", tag)
         .await
         .with_context(|| format!("Failed to fetch xoa-hl release {}", tag))?
@@ -2541,7 +2547,7 @@ struct ReleaseHandle {
 /// release body instead. `build_xoa_hl_sha` (this repo's own HEAD) is
 /// recorded in the body only, `is_image_release_for` matches on it.
 async fn create_github_release(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     tag: &str,
     name: &str,
     target_sha: &str,
@@ -2622,7 +2628,7 @@ async fn create_github_release(
 }
 
 /// Make a draft release public, once its XVA is uploaded. No-op if already public.
-async fn publish_release(client: &reqwest::Client, release: &ReleaseHandle) -> Result<String> {
+async fn publish_release(client: &GitHubClient, release: &ReleaseHandle) -> Result<String> {
     if !release.draft {
         return Ok(release.html_url.clone());
     }
@@ -2700,7 +2706,7 @@ fn is_image_asset(name: &str) -> bool {
 
 /// Uploads the XVA, retrying a failed attempt from scratch.
 async fn upload_asset(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     upload_url: &str,
     assets_url: &str,
     xva_path: &Path,
@@ -2733,7 +2739,7 @@ async fn upload_asset(
 /// One upload attempt. If the release already holds a complete XVA (a forced rebuild), the new file
 /// goes up under a temporary name, then replaces the old asset, so the download URL never breaks.
 async fn upload_asset_once(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     upload_url: &str,
     assets_url: &str,
     xva_path: &Path,

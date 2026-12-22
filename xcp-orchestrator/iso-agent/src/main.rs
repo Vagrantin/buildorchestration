@@ -15,8 +15,8 @@ use shared::{
     fetch_release_rpm_name, fetch_repo_head_sha, fetch_upstream_xolite_version,
     fetch_xoa_proxy_version, load_github_token, locate_dispatch_triggered_run,
     locate_tag_triggered_run, only_non_build_changes, parse_ce_tag, parse_plain_version_tag,
-    query_run_conclusion, AgentStatus, ComponentVersionState, IsoVersionState, OrchestratorError,
-    WorkflowStatus, XCPNG_TARGET_VERSION,
+    query_run_conclusion, AgentStatus, ComponentVersionState, GitHubClient, IsoVersionState,
+    OrchestratorError, WorkflowStatus, XCPNG_TARGET_VERSION,
 };
 use std::fs;
 use std::path::Path;
@@ -98,7 +98,7 @@ fn issued_counter(actual_tag: &str, requested: u32) -> u32 {
 }
 
 /// Remove an ISO tag whose build failed, unless a release already exists on it.
-async fn rollback_unreleased_iso_tag(client: &reqwest::Client, tag: &str) {
+async fn rollback_unreleased_iso_tag(client: &GitHubClient, tag: &str) {
     match fetch_release_by_tag(client, "xcp-ng-ce-iso", tag).await {
         Ok(None) => match delete_tag(client, "xcp-ng-ce-iso", tag).await {
             Ok(()) => warn!(
@@ -168,7 +168,7 @@ fn parse_force_flags() -> Result<ForceFlags, OrchestratorError> {
 }
 
 async fn decide_xoa_proxy_bump(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     state: &mut ComponentVersionState,
     force: bool,
 ) -> Result<BumpDecision, OrchestratorError> {
@@ -211,7 +211,7 @@ async fn decide_xoa_proxy_bump(
 }
 
 async fn decide_xolite_bump(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     state: &mut ComponentVersionState,
     force: bool,
 ) -> Result<BumpDecision, OrchestratorError> {
@@ -265,7 +265,7 @@ async fn decide_xolite_bump(
 /// HEAD and expected version. If so, backfill `state` from it (making local
 /// state self-healing) and return true — nothing needs rebuilding.
 async fn latest_release_matches(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     repo: &str,
     head_sha: &str,
     expected_version: &str,
@@ -312,7 +312,7 @@ fn bump_check_failure_detail(checks: &[(&str, Option<OrchestratorError>)]) -> St
 
 /// Records the last built ISO in the release matrix, from the saved state; builds and tags nothing.
 async fn record_last_iso_in_matrix(
-    client: &reqwest::Client,
+    client: &GitHubClient,
     state: &IsoAgentVersionState,
 ) -> Result<(), OrchestratorError> {
     let iso = &state.iso;
