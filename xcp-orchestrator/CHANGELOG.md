@@ -2,6 +2,17 @@
 
 All notable changes to the XCP-orchestrator workspace are documented in this file.
 
+## 0.3.9.6 (xcp-orchestrator-v0.3.9.6, xoa-vm-agent only)
+
+Release branch release/xoa-vm-agent-0.3.9.6: main at buildorchestration#52. It also
+carries the 0.3.9.5 change (#49), which was released but never pinned on Jenkins,
+the 0.3.9.4 change (#48), the 0.3.9.3 changes (#43, #46) and every Unreleased
+entry below.
+
+- **xoa-vm-agent**: uploads the AlmaLinux ISO to the host's `XCP-HL ISO library`
+  (buildorchestration#52, first Unreleased entry below). Validated on the lab Dev
+  host on 2026-12-22, with a real Packer run (xcp-hl `qa/iso-library-uploads/`).
+
 ## Unreleased
 
 - **xoa-vm-agent**: upload the AlmaLinux ISO to the host's built-in
