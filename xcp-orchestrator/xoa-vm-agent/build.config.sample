@@ -13,6 +13,10 @@
 XCPNG_IP="192.168.1.10"
 XCPNG_USER="root"
 SR_NAME="Local storage"
+# ISO uploads go to the built-in ISO library. Only when no SR has this
+# name do they go to SR_NAME; a library that is full or not attached
+# stops the build. Empty sends ISOs to SR_NAME.
+SR_ISO_NAME="XCP-HL ISO library"
 VM_NETWORK_NAME="Pool-wide network associated with eth0"
 
 # Target XOA VM Specifications

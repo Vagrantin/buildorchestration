@@ -28,6 +28,24 @@ config from the path in `XOA_BUILD_CONFIG` (the job renders it per run).
 They still accept systemd credentials (`CREDENTIALS_DIRECTORY`), but no
 systemd deployment is shipped any more (xcp-hl#77).
 
+### Where `xoa-vm-agent` uploads the ISO
+
+Before Packer runs, the agent reads the build host's SRs over XAPI and sets the
+plugin's `sr_iso_name` (the SR that receives the AlmaLinux ISO upload):
+
+| On the build host | Result |
+|---|---|
+| The `SR_ISO_NAME` SR exists, is attached and has room for the ISO | The ISO goes there. Default: `XCP-HL ISO library` (`/var/opt/xen/xcp-hl-iso`, 20 GB) |
+| No SR has that name (an older host) | The ISO goes to `SR_NAME` (`Local storage`), with a warning in the log |
+| The SR exists but has less free space than the ISO | The build stops with the free space, the ISO size and how to free space |
+| The SR exists but is not attached (PBD unplugged), or the name is used twice | The build stops; plug the PBD or rename the SR |
+
+The ISO size comes from a `HEAD` request on the ISO URL, and the SR's free space
+is read after an `SR.scan`. When either is unknown, the size check is skipped
+with a warning. `SR_ISO_NAME=""` sends the ISO to `SR_NAME`. When a disk with the
+checksum name already exists on any SR, it is reused and nothing is uploaded.
+The VM disks always go to `SR_NAME`.
+
 ## Releases
 
 Binaries come from `xcp-orchestrator-v*` releases built by
