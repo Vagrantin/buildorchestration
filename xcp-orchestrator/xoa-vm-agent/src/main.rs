@@ -2258,8 +2258,20 @@ async fn resolve_iso_target(
 /// SR errors (library not attached, too small) are fatal; a failed disk lookup only costs an upload.
 async fn prepare_iso_vdi(config: &mut BuildConfig) -> Result<()> {
     let (client, url, s) = xapi_login(config).await?;
-    let result = async {
-        let target = resolve_iso_target(&client, &url, &s, config).await?;
+    let result = prepare_iso_vdi_in(&client, &url, &s, config).await;
+    let _ = xapi_call(&client, &url, "session.logout", serde_json::json!([s])).await;
+    result
+}
+
+/// prepare_iso_vdi on an open XAPI session; the live tests call it directly.
+async fn prepare_iso_vdi_in(
+    client: &reqwest::Client,
+    url: &str,
+    s: &str,
+    config: &mut BuildConfig,
+) -> Result<()> {
+    {
+        let target = resolve_iso_target(client, url, s, config).await?;
         config.iso_upload_sr = match &target {
             IsoTarget::Library { .. } => config.sr_iso_name.clone(),
             IsoTarget::Fallback => {
@@ -2275,7 +2287,7 @@ async fn prepare_iso_vdi(config: &mut BuildConfig) -> Result<()> {
             }
         };
 
-        if let Err(e) = find_reusable_iso(&client, &url, &s, config).await {
+        if let Err(e) = find_reusable_iso(client, url, s, config).await {
             config.reuse_iso_vdi = false;
             warn!(
                 "Could not check the ISO disk on {}: {:#}",
@@ -2297,11 +2309,8 @@ async fn prepare_iso_vdi(config: &mut BuildConfig) -> Result<()> {
             "ISO upload SR on {}: {:?}",
             config.xcpng_ip, config.iso_upload_sr
         );
-        Ok::<(), anyhow::Error>(())
+        Ok(())
     }
-    .await;
-    let _ = xapi_call(&client, &url, "session.logout", serde_json::json!([s])).await;
-    result
 }
 
 /// Drops older detached ISO uploads on any SR, and reuses the checksum-named disk wherever it is.
@@ -3657,13 +3666,7 @@ VM_MEMORY_MB="4096"
     #[tokio::test]
     #[ignore]
     async fn live_iso_library_on_a_real_host() {
-        let url = std::env::var("XAPI_URL").expect("XAPI_URL");
-        let file = std::env::var("XAPI_SESSION_FILE").expect("XAPI_SESSION_FILE");
-        let s = std::fs::read_to_string(file).unwrap().trim().to_string();
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap();
+        let (client, url, s) = live_session();
         let mut config = BuildConfig::default();
         let IsoTarget::Library { free, .. } = resolve_iso_target(&client, &url, &s, &config)
             .await
@@ -3689,6 +3692,106 @@ VM_MEMORY_MB="4096"
         println!(
             "missing library: {missing:?}, upload goes to {:?}",
             config.sr_name
+        );
+    }
+
+    /// XAPI_URL and XAPI_SESSION_FILE (an open session) for the ignored live tests.
+    fn live_session() -> (reqwest::Client, String, String) {
+        let url = std::env::var("XAPI_URL").expect("XAPI_URL");
+        let file = std::env::var("XAPI_SESSION_FILE").expect("XAPI_SESSION_FILE");
+        let s = std::fs::read_to_string(file).unwrap().trim().to_string();
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        (client, url, s)
+    }
+
+    /// Runs the production ISO SR step and prints its outcome; the validation list checks it per host state.
+    /// Like a build, it also removes older detached AlmaLinux uploads on that host.
+    #[tokio::test]
+    #[ignore]
+    async fn live_prepare_iso_vdi() {
+        let (client, url, s) = live_session();
+        let mut config = BuildConfig {
+            xcpng_ip: url.clone(),
+            // A checksum no disk carries, so nothing is reused or renamed.
+            almalinux_iso_checksum: format!("sha256:{}", "0".repeat(64)),
+            ..Default::default()
+        };
+        if let Ok(name) = std::env::var("LIVE_SR_ISO_NAME") {
+            config.sr_iso_name = name;
+        }
+        match prepare_iso_vdi_in(&client, &url, &s, &mut config).await {
+            Ok(()) => println!(
+                "OUTCOME ok upload_sr={:?} reuse={}",
+                config.iso_upload_sr, config.reuse_iso_vdi
+            ),
+            Err(e) => println!("OUTCOME error {e:#}"),
+        }
+        let t: serde_json::Value =
+            serde_json::from_str(&generate_packer_template(&config)).unwrap();
+        println!("TEMPLATE sr_iso_name={}", t["builders"][0]["sr_iso_name"]);
+    }
+
+    /// In the library: an older detached upload is removed, the checksum-named disk is reused.
+    #[tokio::test]
+    #[ignore]
+    async fn live_iso_housekeeping_in_library() {
+        let (client, url, s) = live_session();
+        let mut config = BuildConfig {
+            // A unique stem, so no real upload on the host is ever matched.
+            almalinux_iso_url: "https://example.invalid/isolib-livetest-20261222.iso".into(),
+            almalinux_iso_checksum: format!("sha256:{}", "ab".repeat(32)),
+            ..Default::default()
+        };
+        let IsoTarget::Library { sr, .. } = resolve_iso_target(&client, &url, &s, &config)
+            .await
+            .unwrap()
+        else {
+            panic!("no attached {DEFAULT_ISO_SR_NAME:?}");
+        };
+        let current = iso_vdi_name(&config.almalinux_iso_url, &config.almalinux_iso_checksum);
+        let create = |name: String| {
+            serde_json::json!([s, {
+                "name_label": name, "name_description": "isolib live test, delete today",
+                "SR": sr, "virtual_size": "1048576", "type": "user", "sharable": false,
+                "read_only": false, "other_config": {"temp": "temp"},
+                "xenstore_data": {}, "sm_config": {}, "tags": []
+            }])
+        };
+        let stale = xapi_call(
+            &client,
+            &url,
+            "VDI.create",
+            create("isolib-livetest-20261222-000000000000.iso".into()),
+        )
+        .await
+        .unwrap();
+        let kept = xapi_call(&client, &url, "VDI.create", create(current.clone()))
+            .await
+            .unwrap();
+
+        find_reusable_iso(&client, &url, &s, &mut config)
+            .await
+            .unwrap();
+        let stale_gone = xapi_call(&client, &url, "VDI.get_uuid", serde_json::json!([s, stale]))
+            .await
+            .is_err();
+        println!(
+            "stale upload removed: {stale_gone}, reuse of {current:?}: {}",
+            config.reuse_iso_vdi
+        );
+        xapi_call(&client, &url, "VDI.destroy", serde_json::json!([s, kept]))
+            .await
+            .unwrap();
+        assert!(
+            stale_gone,
+            "the older detached upload in the library was kept"
+        );
+        assert!(
+            config.reuse_iso_vdi,
+            "the checksum-named disk in the library was not reused"
         );
     }
 }
