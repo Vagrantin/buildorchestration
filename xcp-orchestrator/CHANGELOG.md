@@ -4,6 +4,12 @@ All notable changes to the XCP-orchestrator workspace are documented in this fil
 
 ## Unreleased
 
+- **xoa-vm-agent**: stop before Packer when the `XCP-HL ISO library` is attached
+  but its partition is not mounted on `/var/opt/xen/xcp-hl-iso` (xcp-hl#459). The
+  SR then reports the dom0 root filesystem, and an upload would fill it. The check
+  reads the stock `lsblk.py` XAPI plugin; a host without it only gets a warning.
+  Checked on the Dev host with the library unmounted on purpose (2026-12-22).
+
 - **xoa-vm-agent**: upload the AlmaLinux ISO to the host's built-in
   `XCP-HL ISO library` SR instead of `Local storage` (new build.config key
   `SR_ISO_NAME`, Packer option `sr_iso_name`). Only a host without that SR
