@@ -3362,8 +3362,9 @@ VM_MEMORY_MB="4096"
 
     #[test]
     fn exported_vm_label_and_disk_payload_regressions() {
+        // -B: the test imports src/normalize_xva.py, which would write src/__pycache__.
         let status = std::process::Command::new("python3")
-            .arg("-I")
+            .args(["-I", "-B"])
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/test_normalize_xva.py"

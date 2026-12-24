@@ -4,6 +4,12 @@ All notable changes to the XCP-orchestrator workspace are documented in this fil
 
 ## Unreleased
 
+- **xoa-vm-agent**: stop tracking `src/__pycache__/normalize_xva.cpython-312.pyc`.
+  The XVA label test imported `normalize_xva.py` and rewrote it on every
+  `cargo test`. The test now runs Python with `-B`, and `.gitignore` skips
+  `__pycache__/` and `*.pyc`. The agent runs the embedded source, never the
+  bytecode.
+
 - **shared, both agents**: the GitHub token no longer leaves for non-GitHub
   hosts (xcp-hl#458). `xoa-vm-agent` sent it to repo.almalinux.org with every
   AlmaLinux checksum fetch, because the GitHub client put it in its default
