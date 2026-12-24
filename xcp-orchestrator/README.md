@@ -39,12 +39,18 @@ plugin's `sr_iso_name` (the SR that receives the AlmaLinux ISO upload):
 | No SR has that name (an older host) | The ISO goes to `SR_NAME` (`Local storage`), with a warning in the log |
 | The SR exists but has less free space than the ISO | The build stops with the free space, the ISO size and how to free space |
 | The SR exists but is not attached (PBD unplugged), or the name is used twice | The build stops; plug the PBD or rename the SR |
+| The built-in library is attached but its partition is not mounted on `/var/opt/xen/xcp-hl-iso` | The build stops: the upload would fill the dom0 root filesystem. Mount it and run `xe sr-scan` |
 
 The ISO size comes from a `HEAD` request on the ISO URL, and the SR's free space
 is read after an `SR.scan`. When either is unknown, the size check is skipped
 with a warning. `SR_ISO_NAME=""` sends the ISO to `SR_NAME`. When a disk with the
 checksum name already exists on any SR, it is reused and nothing is uploaded.
 The VM disks always go to `SR_NAME`.
+
+The mount check uses the stock XCP-ng `lsblk.py` XAPI plugin on the SR's host. It
+applies to the built-in library only (`other_config xcp-hl-managed=iso-store`, or
+the directory `/var/opt/xen/xcp-hl-iso`). On a host without the plugin it is
+skipped with a warning.
 
 ## Releases
 

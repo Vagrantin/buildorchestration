@@ -2209,6 +2209,93 @@ fn require_iso_room(name: &str, free: Option<u64>, iso_bytes: Option<u64>) -> Re
     }
 }
 
+/// Host ref and directory of an attached built-in library PBD; None for other ISO SRs.
+fn library_mount(record: &serde_json::Value, pbds: &serde_json::Value) -> Option<(String, String)> {
+    let managed = record["other_config"]["xcp-hl-managed"].as_str() == Some("iso-store");
+    record["PBDs"]
+        .as_array()?
+        .iter()
+        .filter_map(|p| p.as_str())
+        .map(|p| &pbds[p])
+        .find_map(|pbd| {
+            let location = pbd["device_config"]["location"].as_str().unwrap_or("");
+            let ours = managed || location == ISO_LIBRARY_DIR;
+            (pbd["currently_attached"].as_bool() == Some(true) && ours).then(|| {
+                let dir = if location.is_empty() {
+                    ISO_LIBRARY_DIR
+                } else {
+                    location
+                };
+                (
+                    pbd["host"].as_str().unwrap_or("").to_string(),
+                    dir.to_string(),
+                )
+            })
+        })
+}
+
+/// Every non-empty mountpoint in the lsblk.py plugin reply, children included.
+fn mountpoints(lsblk: &str) -> Result<Vec<String>> {
+    let tree: serde_json::Value =
+        serde_json::from_str(lsblk).context("lsblk.py reply is not JSON")?;
+    let mut todo: Vec<&serde_json::Value> = tree["blockdevices"]
+        .as_array()
+        .context("lsblk.py reply has no blockdevices")?
+        .iter()
+        .collect();
+    let mut found = Vec::new();
+    while let Some(dev) = todo.pop() {
+        if let Some(m) = dev["mountpoint"].as_str().filter(|m| !m.is_empty()) {
+            found.push(m.to_string());
+        }
+        todo.extend(dev["children"].as_array().into_iter().flatten());
+    }
+    Ok(found)
+}
+
+/// Fails when no partition is mounted on the library's directory: uploads would fill dom0's root.
+fn require_mounted(name: &str, dir: &str, mounts: &[String]) -> Result<()> {
+    if mounts.iter().any(|m| m == dir) {
+        return Ok(());
+    }
+    bail!(
+        "SR {:?} is attached but no partition is mounted on {}, so an upload would fill the \
+         dom0 root filesystem. The build does not fall back to another SR when the ISO SR \
+         exists. On the host run `mount {}` (it is in /etc/fstab), then \
+         `xe sr-scan uuid=$(xe sr-list name-label={:?} --minimal)`, and run again",
+        name,
+        dir,
+        dir,
+        name
+    )
+}
+
+/// Checks the library's mount with the stock lsblk.py plugin; a host without it only warns.
+async fn check_library_mounted(
+    client: &reqwest::Client,
+    url: &str,
+    s: &str,
+    name: &str,
+    host: &str,
+    dir: &str,
+) -> Result<()> {
+    let params = serde_json::json!([s, host, "lsblk.py", "list_block_devices", {}]);
+    let mounts = match xapi_call(client, url, "host.call_plugin", params).await {
+        Ok(reply) => mountpoints(reply.as_str().unwrap_or("")),
+        Err(e) => Err(e),
+    };
+    match mounts {
+        Ok(mounts) => require_mounted(name, dir, &mounts),
+        Err(e) => {
+            warn!(
+                "Mount check of {:?} skipped, lsblk.py plugin failed: {:#}",
+                name, e
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Size of the ISO from a HEAD request; None when the server does not say.
 async fn iso_download_size(iso_url: &str) -> Option<u64> {
     // A plain client: the GitHub client would send its token to the mirror.
@@ -2242,6 +2329,9 @@ async fn resolve_iso_target(
     let IsoTarget::Library { sr, free } = target else {
         return Ok(IsoTarget::Fallback);
     };
+    if let Some((host, dir)) = library_mount(&srs[&sr], &pbds) {
+        check_library_mounted(client, url, s, &config.sr_iso_name, &host, &dir).await?;
+    }
     // XAPI only updates physical_utilisation on a scan.
     let free = match xapi_call(client, url, "SR.scan", serde_json::json!([s, sr])).await {
         Ok(_) => {
@@ -3537,9 +3627,57 @@ VM_MEMORY_MB="4096"
         let pbds = serde_json::json!({
             "OpaqueRef:pbd-local": {"currently_attached": true},
             "OpaqueRef:pbd-tools": {"currently_attached": true},
-            "OpaqueRef:pbd-lib": {"currently_attached": library_attached},
+            "OpaqueRef:pbd-lib": {"currently_attached": library_attached,
+                "host": "OpaqueRef:host",
+                "device_config": {"location": ISO_LIBRARY_DIR, "legacy_mode": "true"}},
         });
         (srs, pbds)
+    }
+
+    /// lsblk.py list_block_devices reply, shaped like the Dev host's (2026-12-22).
+    fn lsblk(library_mounted: bool) -> String {
+        let lib = if library_mounted { ISO_LIBRARY_DIR } else { "" };
+        serde_json::json!({"blockdevices": [
+            {"kname": "sr0", "mountpoint": "", "type": "rom"},
+            {"kname": "sda", "mountpoint": "", "type": "disk", "children": [
+                {"kname": "sda1", "mountpoint": "/", "type": "part"},
+                {"kname": "sda7", "mountpoint": lib, "type": "part"}]}]})
+        .to_string()
+    }
+
+    #[test]
+    fn built_in_library_is_mount_checked_other_iso_srs_are_not() {
+        let (mut srs, mut pbds) = host_records(true, 0);
+        assert_eq!(
+            library_mount(&srs["OpaqueRef:lib"], &pbds),
+            Some(("OpaqueRef:host".into(), ISO_LIBRARY_DIR.into()))
+        );
+        srs["OpaqueRef:lib"]["other_config"] = serde_json::json!({});
+        pbds["OpaqueRef:pbd-lib"]["device_config"]["location"] = "/srv/isos".into();
+        assert_eq!(library_mount(&srs["OpaqueRef:lib"], &pbds), None);
+        let (srs, pbds) = host_records(false, 0);
+        assert_eq!(library_mount(&srs["OpaqueRef:lib"], &pbds), None);
+    }
+
+    #[test]
+    fn unmounted_library_is_an_error_with_the_fix() {
+        let mounted = mountpoints(&lsblk(true)).unwrap();
+        assert!(
+            mounted.contains(&ISO_LIBRARY_DIR.to_string()),
+            "{mounted:?}"
+        );
+        require_mounted(DEFAULT_ISO_SR_NAME, ISO_LIBRARY_DIR, &mounted).unwrap();
+        let unmounted = mountpoints(&lsblk(false)).unwrap();
+        assert_eq!(unmounted, vec!["/".to_string()]);
+        let e = require_mounted(DEFAULT_ISO_SR_NAME, ISO_LIBRARY_DIR, &unmounted)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("no partition is mounted on /var/opt/xen/xcp-hl-iso"),
+            "{e}"
+        );
+        assert!(e.contains("`mount /var/opt/xen/xcp-hl-iso`"), "{e}");
+        assert!(mountpoints("not json").is_err());
     }
 
     #[test]
