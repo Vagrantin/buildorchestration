@@ -2218,7 +2218,7 @@ fn library_mount(record: &serde_json::Value, pbds: &serde_json::Value) -> Option
         .filter_map(|p| p.as_str())
         .map(|p| &pbds[p])
         .find_map(|pbd| {
-            let location = pbd["device_config"]["location"].as_str().unwrap_or("");
+            let location = trim_dir(pbd["device_config"]["location"].as_str().unwrap_or(""));
             let ours = managed || location == ISO_LIBRARY_DIR;
             (pbd["currently_attached"].as_bool() == Some(true) && ours).then(|| {
                 let dir = if location.is_empty() {
@@ -2234,7 +2234,15 @@ fn library_mount(record: &serde_json::Value, pbds: &serde_json::Value) -> Option
         })
 }
 
-/// Every non-empty mountpoint in the lsblk.py plugin reply, children included.
+/// The path without trailing slashes, so `/x/` and `/x` compare equal; `/` stays `/`.
+fn trim_dir(path: &str) -> &str {
+    match path.trim_end_matches('/') {
+        "" if path.starts_with('/') => "/",
+        trimmed => trimmed,
+    }
+}
+
+/// Every mountpoint in the lsblk.py reply, children included. Reads `mountpoint` and newer `mountpoints`.
 fn mountpoints(lsblk: &str) -> Result<Vec<String>> {
     let tree: serde_json::Value =
         serde_json::from_str(lsblk).context("lsblk.py reply is not JSON")?;
@@ -2244,18 +2252,33 @@ fn mountpoints(lsblk: &str) -> Result<Vec<String>> {
         .iter()
         .collect();
     let mut found = Vec::new();
+    let mut has_field = false;
     while let Some(dev) = todo.pop() {
-        if let Some(m) = dev["mountpoint"].as_str().filter(|m| !m.is_empty()) {
-            found.push(m.to_string());
-        }
+        has_field |= dev.get("mountpoint").is_some() || dev.get("mountpoints").is_some();
+        let single = dev["mountpoint"].as_str().into_iter();
+        let many = dev["mountpoints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.as_str());
+        found.extend(
+            single
+                .chain(many)
+                .filter(|m| !m.is_empty())
+                .map(|m| trim_dir(m).to_string()),
+        );
         todo.extend(dev["children"].as_array().into_iter().flatten());
+    }
+    // An unknown reply format must only warn, never stop a build whose library is mounted.
+    if !has_field {
+        bail!("lsblk.py reply has no mountpoint field");
     }
     Ok(found)
 }
 
 /// Fails when no partition is mounted on the library's directory: uploads would fill dom0's root.
 fn require_mounted(name: &str, dir: &str, mounts: &[String]) -> Result<()> {
-    if mounts.iter().any(|m| m == dir) {
+    if mounts.iter().any(|m| trim_dir(m) == trim_dir(dir)) {
         return Ok(());
     }
     bail!(
@@ -3678,6 +3701,36 @@ VM_MEMORY_MB="4096"
         );
         assert!(e.contains("`mount /var/opt/xen/xcp-hl-iso`"), "{e}");
         assert!(mountpoints("not json").is_err());
+    }
+
+    #[test]
+    fn library_path_with_a_trailing_slash_is_the_same_directory() {
+        let (srs, mut pbds) = host_records(true, 0);
+        pbds["OpaqueRef:pbd-lib"]["device_config"]["location"] =
+            format!("{}/", ISO_LIBRARY_DIR).into();
+        let (_, dir) = library_mount(&srs["OpaqueRef:lib"], &pbds).unwrap();
+        assert_eq!(dir, ISO_LIBRARY_DIR);
+        let slash = vec![format!("{}/", ISO_LIBRARY_DIR)];
+        require_mounted(DEFAULT_ISO_SR_NAME, ISO_LIBRARY_DIR, &slash).unwrap();
+        require_mounted(DEFAULT_ISO_SR_NAME, &slash[0], &[ISO_LIBRARY_DIR.into()]).unwrap();
+        assert_eq!(trim_dir("/"), "/");
+        assert_eq!(trim_dir("//"), "/");
+    }
+
+    #[test]
+    fn lsblk_mountpoints_array_is_read_and_unknown_formats_are_errors() {
+        let newer = serde_json::json!({"blockdevices": [
+            {"kname": "sda", "mountpoints": [null], "children": [
+                {"kname": "sda1", "mountpoints": ["/"]},
+                {"kname": "sda7", "mountpoints": [ISO_LIBRARY_DIR, "/mnt/other"]}]}]})
+        .to_string();
+        let mut found = mountpoints(&newer).unwrap();
+        found.sort();
+        assert_eq!(found, vec!["/", "/mnt/other", ISO_LIBRARY_DIR]);
+        // No mountpoint field at all: the caller warns instead of stopping the build.
+        let unknown = r#"{"blockdevices": [{"kname": "sda", "children": [{"kname": "sda7"}]}]}"#;
+        assert!(mountpoints(unknown).is_err());
+        assert!(mountpoints(r#"{"blockdevices": []}"#).is_err());
     }
 
     #[test]

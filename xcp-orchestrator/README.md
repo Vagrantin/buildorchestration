@@ -49,8 +49,8 @@ The VM disks always go to `SR_NAME`.
 
 The mount check uses the stock XCP-ng `lsblk.py` XAPI plugin on the SR's host. It
 applies to the built-in library only (`other_config xcp-hl-managed=iso-store`, or
-the directory `/var/opt/xen/xcp-hl-iso`). On a host without the plugin it is
-skipped with a warning.
+the directory `/var/opt/xen/xcp-hl-iso`). On a host without the plugin, or when
+its reply has no mountpoint field, it is skipped with a warning.
 
 ## Releases
 
