@@ -4,6 +4,11 @@ All notable changes to the XCP-orchestrator workspace are documented in this fil
 
 ## Unreleased
 
+- **xoa-vm-agent**: two edge cases of the ISO library mount check (#54). A
+  library path or mountpoint with a trailing slash now matches the directory.
+  The check also reads the `mountpoints` array of newer `lsblk`; a reply with
+  no mountpoint field at all now only warns instead of stopping the build.
+
 - **shared, both agents**: the GitHub token no longer leaves for non-GitHub
   hosts (xcp-hl#458). `xoa-vm-agent` sent it to repo.almalinux.org with every
   AlmaLinux checksum fetch, because the GitHub client put it in its default
