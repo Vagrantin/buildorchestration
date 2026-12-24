@@ -2,6 +2,19 @@
 
 All notable changes to the XCP-orchestrator workspace are documented in this file.
 
+## 0.3.9.7 (xcp-orchestrator-v0.3.9.7, xoa-vm-agent only)
+
+Release branch release/xoa-vm-agent-0.3.9.7: main at buildorchestration#54. It
+also carries the 0.3.9.6 change (#52) and every Unreleased entry below.
+
+- **shared, both agents**: the GitHub token no longer goes to non-GitHub hosts
+  (buildorchestration#53, xcp-hl#458, first Unreleased entry below). Before
+  this release, xoa-vm-agent sent it to repo.almalinux.org with every AlmaLinux
+  checksum fetch. Rotate the Prod token once this release is pinned on Jenkins.
+- **xoa-vm-agent**: refuses an attached but unmounted `XCP-HL ISO library`
+  (buildorchestration#54, xcp-hl#459, second Unreleased entry below). Checked
+  live on the Dev host on 2026-12-22.
+
 ## Unreleased
 
 - **shared, both agents**: the GitHub token no longer leaves for non-GitHub
